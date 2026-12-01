@@ -45,6 +45,9 @@ _DEFAULT_ENTRY_LIMIT: int = 5
 # Hudson Rock Cavalier API base URL.
 _HR_BASE = "https://cavalier.hudsonrock.com/api/json/v2/osint-tools"
 
+# Dark Radar free API (no key, masked summary). Docs: https://darkradar.com/docs/free-api
+_DR_URL = "https://api.darkradar.com/api/data"
+
 # ProxyNova COMB (Collection Of Many Breaches) — email-only, no key needed.
 _PN_BASE = "https://api.proxynova.com/comb"
 
@@ -86,6 +89,8 @@ class LeakReport:
     hr_stealers: list[StealerEntry] = field(default_factory=list)
     hr_employees: list[dict] = field(default_factory=list)
     hr_users: list[dict] = field(default_factory=list)
+    # Dark Radar (masked summary)
+    dr: dict = field(default_factory=dict)
     # ProxyNova COMB (email only)
     comb_count: int = 0
     comb_entries: list[CombEntry] = field(default_factory=list)
@@ -289,6 +294,48 @@ def _fetch_hudson_rock(
     return message, stealers, employees, users
 
 
+def _fetch_dark_radar(target: str, target_type: str) -> dict:
+    """
+    Query Dark Radar's free API for *target* (email, domain or username).
+
+    :return: The ``data`` object of the response (``{}`` when unavailable).
+    """
+    params = {"searchType": target_type, "searchValue": target}
+    printer.debug(f"Dark Radar → {_DR_URL}?searchType={target_type}&searchValue={target}")
+    raw = _get(_DR_URL, params=params)
+    if not raw:
+        return {}
+    data = raw.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _print_dark_radar(data: dict, target_type: str) -> None:
+    """Print a Dark Radar summary."""
+    if target_type == "domain":
+        counts = data.get("counts") or {}
+        if counts:
+            printer.success(
+                f"    {'Compromised':<22} : {counts.get('total')} "
+                f"(employees {counts.get('employees')}, users {counts.get('users')}, "
+                f"third-party sites {counts.get('thirdParties')})"
+            )
+        elif data.get("range"):
+            printer.success(f"    {'Records':<22} : {data.get('range')}")
+        if data.get("lastEmployee"):
+            printer.success(f"    {'Last employee seen':<22} : {data.get('lastEmployee')}")
+        if data.get("lastUser"):
+            printer.success(f"    {'Last user seen':<22} : {data.get('lastUser')}")
+        families = data.get("families") or []
+        if families:
+            text = ", ".join(f"{f.get('name')} ({f.get('share')}%)" for f in families)
+            printer.success(f"    {'Stealer families':<22} : {text}")
+    else:
+        printer.success(f"    {'Last seen':<22} : {data.get('lastSeen') or 'unknown'}")
+        printer.success(f"    {'Stealer family':<22} : {data.get('stealerFamily') or 'unknown'}")
+        if data.get("services"):
+            printer.success(f"    {'Saved logins':<22} : {data.get('services')}")
+
+
 def _parse_stealer(raw: dict) -> StealerEntry:
     """
     Convert a raw Hudson Rock stealer dict into a typed :class:`StealerEntry`.
@@ -455,6 +502,13 @@ def _export(report: LeakReport, fmt: str) -> None:
                                 fh.write(f"  {k:<20}: {v}\n")
                             fh.write("\n")
 
+                    # Dark Radar
+                    if report.dr:
+                        fh.write("\nDARK RADAR\n")
+                        fh.write("-" * 80 + "\n")
+                        for k, v in report.dr.items():
+                            fh.write(f"  {k:<20}: {v}\n")
+
                     # COMB
                     if report.comb_count:
                         fh.write(
@@ -532,6 +586,7 @@ def _export(report: LeakReport, fmt: str) -> None:
                         "employees": report.hr_employees,
                         "users": report.hr_users,
                     },
+                    "dark_radar": report.dr,
                     "proxynova_comb": {
                         "total_hits": report.comb_count,
                         "entries": [asdict(e) for e in report.comb_entries],
@@ -664,7 +719,18 @@ def lookup(target: str) -> None:
     else:
         printer.warning("No stealer records found on Hudson Rock for this target.")
 
-    # Source 2 — ProxyNova COMB (email only)
+    # Source 2 — Dark Radar
+    printer.noprefix("")
+    printer.section("Dark Radar")
+    printer.info(f"Querying Dark Radar for {Style.BRIGHT}{target}{Style.RESET_ALL}...")
+    report.dr = _fetch_dark_radar(target, target_type)
+    if report.dr.get("found"):
+        printer.success("Found in infostealer logs.")
+        _print_dark_radar(report.dr, target_type)
+    elif report.dr:
+        printer.warning("No infostealer records found on Dark Radar for this target.")
+
+    # Source 3 — ProxyNova COMB (email only)
     if target_type == "email":
         printer.noprefix("")
         printer.section("ProxyNova COMB Dataset")
@@ -714,6 +780,9 @@ def lookup(target: str) -> None:
         printer.info(
             f"HR users      : {Style.BRIGHT}{len(report.hr_users)}{Style.RESET_ALL}"
         )
+    printer.info(
+        f"Dark Radar    : {Style.BRIGHT}{'found' if report.dr.get('found') else 'not found'}{Style.RESET_ALL}"
+    )
     if target_type == "email":
         printer.info(
             f"COMB hits     : {Style.BRIGHT}{report.comb_count:,}{Style.RESET_ALL}"
@@ -728,4 +797,8 @@ def lookup(target: str) -> None:
     printer.info(
         f"Hudson Rock raw data : "
         f"{Style.BRIGHT}https://cavalier.hudsonrock.com{Style.RESET_ALL}"
+    )
+    printer.info(
+        f"Dark Radar           : "
+        f"{Style.BRIGHT}https://darkradar.com{Style.RESET_ALL}"
     )
