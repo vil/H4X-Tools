@@ -48,6 +48,9 @@ _HR_BASE = "https://cavalier.hudsonrock.com/api/json/v2/osint-tools"
 # Dark Radar free API (no key, masked summary). Docs: https://darkradar.com/docs/free-api
 _DR_URL = "https://api.darkradar.com/api/data"
 
+# VantaPrism free API (no key). Docs: https://docs.vantaprism.io/free-osint-api/overview
+_VP_BASE = "https://api.vantaprism.io/v1/osint"
+
 # ProxyNova COMB (Collection Of Many Breaches) — email-only, no key needed.
 _PN_BASE = "https://api.proxynova.com/comb"
 
@@ -91,6 +94,8 @@ class LeakReport:
     hr_users: list[dict] = field(default_factory=list)
     # Dark Radar (masked summary)
     dr: dict = field(default_factory=dict)
+    # VantaPrism (machines for email / username, domain summary for domains)
+    vp: dict = field(default_factory=dict)
     # ProxyNova COMB (email only)
     comb_count: int = 0
     comb_entries: list[CombEntry] = field(default_factory=list)
@@ -336,6 +341,78 @@ def _print_dark_radar(data: dict, target_type: str) -> None:
             printer.success(f"    {'Saved logins':<22} : {data.get('services')}")
 
 
+def _fetch_vantaprism(target: str, target_type: str) -> dict | None:
+    """
+    Query VantaPrism's free API for *target* (email, domain or username).
+
+    :return: ``{"machines": [...], "more": bool}`` for an email / username, the
+             domain summary for a domain, ``{}`` when nothing was found, or
+             ``None`` when the request failed.
+    """
+    url = f"{_VP_BASE}/{target_type}"
+    params = {"value": target}
+    if target_type != "domain":
+        params["limit"] = "100"
+    printer.debug(f"VantaPrism → {url}?value={target}")
+    raw = _get(url, params=params)
+    if raw is None:
+        return None
+    data = raw.get("data")
+    if not isinstance(data, dict):
+        return {}
+    if target_type == "domain":
+        return data
+    machines = [m for m in data.get("machines") or [] if isinstance(m, dict)]
+    if not machines:
+        return {}
+    return {"machines": machines, "more": bool(raw.get("nextCursor"))}
+
+
+def _print_vantaprism_machine(machine: dict, index: int, total: str) -> None:
+    """Print one infected machine returned by VantaPrism."""
+    printer.info(f"  Entry {index}/{total}")
+    rows = (
+        ("Date compromised", machine.get("date_compromised")),
+        ("Stealer family", machine.get("stealer_family")),
+        ("OS", machine.get("os")),
+        ("Country", machine.get("country")),
+        ("IP address", machine.get("ip")),
+        ("Antiviruses", ", ".join(machine.get("antiviruses") or [])),
+        ("Saved logins", machine.get("credentials")),
+        ("Services", machine.get("services")),
+        ("Top logins", ", ".join(machine.get("top_logins") or [])),
+    )
+    for label, value in rows:
+        if value not in (None, ""):
+            printer.success(f"    {label:<22} : {value}")
+    printer.noprefix("")
+
+
+def _print_vantaprism_domain(data: dict, limit: int | None) -> None:
+    """Print VantaPrism's summary of a domain."""
+    totals = data.get("totals") or {}
+    printer.success(
+        f"    {'Infected machines':<22} : {totals.get('machines', 0)} "
+        f"(employees {totals.get('employee_machines', 0)}, "
+        f"users {totals.get('user_machines', 0)})"
+    )
+    if data.get("last_employee_compromised"):
+        printer.success(
+            f"    {'Last employee':<22} : {data['last_employee_compromised']}"
+        )
+    if data.get("last_user_compromised"):
+        printer.success(f"    {'Last user':<22} : {data['last_user_compromised']}")
+    families = data.get("stealer_families") or []
+    if families:
+        text = ", ".join(f"{f.get('value')} ({f.get('machines')})" for f in families[:5])
+        printer.success(f"    {'Stealer families':<22} : {text}")
+    for label, key in (("Employee URL", "employee_urls"), ("User URL", "user_urls")):
+        for rec in (data.get(key) or [])[:limit]:
+            printer.success(
+                f"    {label:<22} : {rec.get('url')} ({rec.get('machines')} machines)"
+            )
+
+
 def _parse_stealer(raw: dict) -> StealerEntry:
     """
     Convert a raw Hudson Rock stealer dict into a typed :class:`StealerEntry`.
@@ -509,6 +586,19 @@ def _export(report: LeakReport, fmt: str) -> None:
                         for k, v in report.dr.items():
                             fh.write(f"  {k:<20}: {v}\n")
 
+                    # VantaPrism
+                    if report.vp:
+                        fh.write("\nVANTAPRISM  (https://vantaprism.io)\n")
+                        fh.write("-" * 80 + "\n")
+                        if report.target_type == "domain":
+                            for k, v in report.vp.items():
+                                fh.write(f"  {k:<20}: {v}\n")
+                        else:
+                            for i, machine in enumerate(report.vp["machines"], 1):
+                                fh.write(f"  [{i}]\n")
+                                for k, v in machine.items():
+                                    fh.write(f"      {k:<20}: {v}\n")
+
                     # COMB
                     if report.comb_count:
                         fh.write(
@@ -556,6 +646,22 @@ def _export(report: LeakReport, fmt: str) -> None:
                                 " | ".join(s.top_passwords),
                             ]
                         )
+                    # VantaPrism machines (same columns, blank where not provided)
+                    for m in report.vp.get("machines", []):
+                        writer.writerow(
+                            [
+                                "vantaprism",
+                                m.get("date_compromised", ""),
+                                m.get("stealer_family", ""),
+                                "",
+                                m.get("os", ""),
+                                m.get("ip", ""),
+                                "",
+                                "",
+                                " | ".join(m.get("top_logins") or []),
+                                "",
+                            ]
+                        )
                     # COMB entries
                     if report.comb_entries:
                         writer.writerow([])
@@ -587,6 +693,7 @@ def _export(report: LeakReport, fmt: str) -> None:
                         "users": report.hr_users,
                     },
                     "dark_radar": report.dr,
+                    "vantaprism": report.vp,
                     "proxynova_comb": {
                         "total_hits": report.comb_count,
                         "entries": [asdict(e) for e in report.comb_entries],
@@ -630,6 +737,8 @@ def lookup(target: str) -> None:
     - **Hudson Rock Cavalier API** — stealer-log intelligence (email, domain,
       username). Returns infected-computer records including date of compromise,
       stealer family, machine details, and masked credential samples.
+    - **VantaPrism** — infostealer exposure (email, domain, username). Returns
+      infected machines, or an employee / user summary for a domain.
     - **ProxyNova COMB** — Collection Of Many Breaches credential dataset
       (email only). Returns the total number of hits and raw credential lines.
 
@@ -730,7 +839,36 @@ def lookup(target: str) -> None:
     elif report.dr:
         printer.warning("No infostealer records found on Dark Radar for this target.")
 
-    # Source 3 — ProxyNova COMB (email only)
+    # Source 3 — VantaPrism
+    printer.noprefix("")
+    printer.section("VantaPrism")
+    printer.info(f"Querying VantaPrism for {Style.BRIGHT}{target}{Style.RESET_ALL}...")
+    vp = _fetch_vantaprism(target, target_type)
+    report.vp = vp or {}
+    vp_status = "failed" if vp is None else "found" if vp else "not found"
+    if vp and target_type == "domain":
+        printer.success("Found in infostealer logs.")
+        _print_vantaprism_domain(vp, entry_limit)
+    elif vp:
+        machines = vp["machines"]
+        total = f"{len(machines)}{'+' if vp['more'] else ''}"
+        printer.success(
+            f"Found {Style.BRIGHT}{total}{Style.RESET_ALL} infected machine(s)."
+        )
+        printer.noprefix("")
+        shown = machines[:entry_limit]
+        for i, machine in enumerate(shown, 1):
+            _print_vantaprism_machine(machine, i, total)
+        if len(shown) < len(machines):
+            hint = f"the first {len(machines)}" if vp["more"] else "all"
+            printer.info(
+                f"  ... {len(machines) - len(shown)} more record(s) not shown "
+                f"(export to see {hint})."
+            )
+    elif vp is not None:
+        printer.warning("No infostealer records found on VantaPrism for this target.")
+
+    # Source 4 — ProxyNova COMB (email only)
     if target_type == "email":
         printer.noprefix("")
         printer.section("ProxyNova COMB Dataset")
@@ -783,6 +921,7 @@ def lookup(target: str) -> None:
     printer.info(
         f"Dark Radar    : {Style.BRIGHT}{'found' if report.dr.get('found') else 'not found'}{Style.RESET_ALL}"
     )
+    printer.info(f"VantaPrism    : {Style.BRIGHT}{vp_status}{Style.RESET_ALL}")
     if target_type == "email":
         printer.info(
             f"COMB hits     : {Style.BRIGHT}{report.comb_count:,}{Style.RESET_ALL}"
@@ -801,4 +940,8 @@ def lookup(target: str) -> None:
     printer.info(
         f"Dark Radar           : "
         f"{Style.BRIGHT}https://darkradar.com{Style.RESET_ALL}"
+    )
+    printer.info(
+        f"VantaPrism           : "
+        f"{Style.BRIGHT}https://vantaprism.io{Style.RESET_ALL}"
     )
